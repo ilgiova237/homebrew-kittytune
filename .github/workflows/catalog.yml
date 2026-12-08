@@ -1,0 +1,107 @@
+name: Verify and maintain KittyTune catalog
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 7 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: kittytune-catalog-${{ github.workflow }}
+  cancel-in-progress: false
+jobs:
+  verify-updater:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install DMG inspection tool
+        if: ${{ github.repository == 'ilgiova237/homebrew-kittytune' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y 7zip
+      - name: Test write guards and a real release refresh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python tools/test_sync_catalog.py --integration homebrew --assets-dir "$RUNNER_TEMP/assets" --report "$RUNNER_TEMP/update-report.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verified-update-report
+          path: ${{ runner.temp }}/update-report.json
+          if-no-files-found: ignore
+  maintain:
+    if: github.event_name != 'push' && github.repository == 'ilgiova237/homebrew-kittytune'
+    needs: [verify-updater]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install DMG inspection tool
+        if: ${{ github.repository == 'ilgiova237/homebrew-kittytune' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y 7zip
+      - name: Refresh only the verified package recipe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python tools/sync_catalog.py --package homebrew --assets-dir "$RUNNER_TEMP/assets" --report "$RUNNER_TEMP/maintenance.json" --write
+      - name: Commit only an actual recipe update
+        run: |
+          git add -- Casks/kittytune.rb
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Update KittyTune from verified upstream release'
+            git push origin HEAD:main
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: maintenance-report
+          path: ${{ runner.temp }}/maintenance.json
+          if-no-files-found: ignore
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: xcode-27
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Install from the public Homebrew tap
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          brew tap ilgiova237/kittytune
+          cask=ilgiova237/kittytune/kittytune
+          if brew command trust >/dev/null 2>&1; then
+            brew trust --cask "$cask"
+          fi
+          brew style "$(brew --repository ilgiova237/kittytune)/Casks/kittytune.rb"
+          brew audit --cask --online "$cask"
+          brew livecheck --cask "$cask"
+          brew install --cask "$cask"
+          brew list --cask "$cask"
+          brew uninstall --cask "$cask"
+          if brew list --cask --versions kittytune; then
+            echo 'KittyTune remains installed after removal' >&2
+            exit 1
+          fi
